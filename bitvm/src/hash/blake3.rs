@@ -8,7 +8,7 @@ pub use bitcoin_script::builder::StructuredScript as Script;
 pub use bitcoin_script::script;
 
 use crate::bigint::U256;
-use crate::hash::blake3_utils::{compress, get_flags_for_block, TablesVars};
+use crate::hash::blake3_utils::{compress, get_flags_for_block, TablesVars, WordVal};
 
 /// Internal BLAKE3 implementation.
 ///
@@ -100,113 +100,163 @@ fn blake3(
     }
 
     //process each msg_block
+    let limb_count = 256u32.div_ceil(limb_len as u32);
     for i in 0..num_blocks {
-        // unpack the compact form of message
-        stack.custom(
-            script!(
-                {U256::verify_bigint_on_stack_with_limb_size(limb_len as u32)}
-                {U256::transform_limbsize(limb_len as u32, 4)}
-                for _ in 0..64{
-                    OP_TOALTSTACK
-                }
-            ),
-            1,
-            false,
-            0,
-            &format!("unpack msg{}p1", i),
-        );
+        let block_len = msg_len.min(64);
+        let num_active_words = block_len.div_ceil(4);
 
-        stack.custom(
-            script!(
-                {U256::verify_bigint_on_stack_with_limb_size(limb_len as u32)}
-                {U256::transform_limbsize(limb_len as u32, 4)}
-                for _ in 0..64{
-                    OP_FROMALTSTACK
-                }
-            ),
-            1,
-            false,
-            0,
-            &format!("unpack msg{}p0", i),
-        );
-
-        // handle padding if it is the last block
-        if i == (num_blocks - 1) && msg_len != 64 {
-            // due to LE representation, msg portion can be on top of padding.
-            let j = msg_len % 4;
-            let pad_bytes = 64 + j - msg_len - 4;
+        if i == (num_blocks - 1) && block_len <= 32 {
+            // msg_p1 is pure padding: still validate its limb range, then drop directly
+            // without unpacking to 64 nibbles or round-tripping through the altstack.
+            stack.custom(
+                script!(
+                    { U256::verify_bigint_on_stack_with_limb_size(limb_len as u32) }
+                    for _ in 0..(limb_count / 2) {
+                        OP_2DROP
+                    }
+                    if limb_count % 2 == 1 {
+                        OP_DROP
+                    }
+                ),
+                1,
+                false,
+                0,
+                &format!("verify and drop unused padding msg{}p1", i),
+            );
 
             stack.custom(
                 script!(
-                    //Drop whatever padding has been added for packing to limbs and pad with zeros
-                    for _ in 0..pad_bytes {
-                        OP_2DROP
-                    }
-
-                    for _ in 0..(j*2) {
-                        OP_TOALTSTACK
-                    }
-
-                    for _ in 0..(4-j) {
-                        OP_2DROP
-                    }
-
-                    for j in 0..(4-j) * 2 {
-                        if j <= 1 {
-                            OP_0
-                        } else if j % 2 == 1 {
-                            OP_2DUP
-                        } // no else since loop is even
-                    }
-
-                    for _ in 0..(j*2){
-                        OP_FROMALTSTACK
-                    }
-
-                    for j in 0..(pad_bytes*2) {
-                        if j <= 1 {
-                            OP_0
-                        } else if j % 2 == 1 {
-                            OP_2DUP
-                        } // no else since loop is even
-                    }
+                    { U256::verify_bigint_on_stack_with_limb_size(limb_len as u32) }
+                    { U256::transform_limbsize(limb_len as u32, 4) }
                 ),
-                0,
+                1,
                 false,
                 0,
-                "padding",
+                &format!("unpack msg{}p0", i),
             );
+
+            // Drop full unused words from msg_p0 (words num_active_words..8) and
+            // zero-mask the high padding bytes of any partial final word.
+            let drop_full_bytes = (8 - num_active_words) * 4;
+            let j = block_len % 4;
+            if drop_full_bytes > 0 || j != 0 {
+                stack.custom(
+                    script!(
+                        for _ in 0..drop_full_bytes {
+                            OP_2DROP
+                        }
+                        if j != 0 {
+                            for _ in 0..(j * 2) {
+                                OP_TOALTSTACK
+                            }
+                            for _ in 0..(4 - j) {
+                                OP_2DROP
+                            }
+                            for k in 0..((4 - j) * 2) {
+                                if k <= 1 {
+                                    OP_0
+                                } else if k % 2 == 1 {
+                                    OP_2DUP
+                                }
+                            }
+                            for _ in 0..(j * 2) {
+                                OP_FROMALTSTACK
+                            }
+                        }
+                    ),
+                    0,
+                    false,
+                    0,
+                    "trim padding",
+                );
+            }
+        } else {
+            // unpack the compact form of message
+            stack.custom(
+                script!(
+                    { U256::verify_bigint_on_stack_with_limb_size(limb_len as u32) }
+                    { U256::transform_limbsize(limb_len as u32, 4) }
+                    for _ in 0..64 {
+                        OP_TOALTSTACK
+                    }
+                ),
+                1,
+                false,
+                0,
+                &format!("unpack msg{}p1", i),
+            );
+
+            stack.custom(
+                script!(
+                    { U256::verify_bigint_on_stack_with_limb_size(limb_len as u32) }
+                    { U256::transform_limbsize(limb_len as u32, 4) }
+                    for _ in 0..64 {
+                        OP_FROMALTSTACK
+                    }
+                ),
+                1,
+                false,
+                0,
+                &format!("unpack msg{}p0", i),
+            );
+
+            // handle padding if it is a partial last block (32 < block_len < 64)
+            if i == (num_blocks - 1) && block_len < 64 {
+                let drop_full_bytes = (16 - num_active_words) * 4;
+                let j = block_len % 4;
+                stack.custom(
+                    script!(
+                        for _ in 0..drop_full_bytes {
+                            OP_2DROP
+                        }
+                        if j != 0 {
+                            for _ in 0..(j * 2) {
+                                OP_TOALTSTACK
+                            }
+                            for _ in 0..(4 - j) {
+                                OP_2DROP
+                            }
+                            for k in 0..((4 - j) * 2) {
+                                if k <= 1 {
+                                    OP_0
+                                } else if k % 2 == 1 {
+                                    OP_2DUP
+                                }
+                            }
+                            for _ in 0..(j * 2) {
+                                OP_FROMALTSTACK
+                            }
+                        }
+                    ),
+                    0,
+                    false,
+                    0,
+                    "trim padding",
+                );
+            }
         }
 
-        //make a hashmap of msgs
-        let mut original_message = Vec::new();
-        for i in 0..16 {
-            let m = stack.define(8, &format!("msg_{}", i));
-            original_message.push(m);
+        // Active words are runtime StackVariables; trailing zero padding words are compile-time Const(0)
+        let mut message = HashMap::with_capacity(16);
+        for m in 0..num_active_words {
+            let v = stack.define(8, &format!("msg_{}", m));
+            message.insert(m as u8, WordVal::Var(v));
         }
-
-        // create the current block message map
-        let mut message = HashMap::new();
-        for m in 0..16 {
-            message.insert(m as u8, original_message[m as usize]);
+        for m in num_active_words..16 {
+            message.insert(m as u8, WordVal::Const(0));
         }
 
         compress(
             stack,
             i != 0,
             0,
-            msg_len.min(64),
+            block_len,
             get_flags_for_block(i, num_blocks),
             message,
             &tables,
             8,
             i == num_blocks - 1,
         );
-
-        //delete the intermediate states
-        for _ in 0..8 {
-            stack.drop(stack.get_var_from_stack(0));
-        }
 
         if msg_len > 64 {
             msg_len -= 64;
@@ -641,6 +691,28 @@ mod tests {
         });
         println! {"{:?} {:?} {:?} {:?}", res.success, res.final_stack, res.stats, res.last_opcode};
         assert_eq!(res.success, false);
+        assert_eq!(res.last_opcode, Some(bitcoin::opcodes::all::OP_VERIFY));
+    }
+
+    #[test]
+    fn test_padding_edge_lengths_and_short_invalid_input() {
+        // Cover every word/block/half-block padding boundary (including <=32B msg_p1 drop path)
+        for &len in &[
+            1usize, 2, 3, 4, 5, 19, 20, 31, 32, 33, 34, 35, 36, 40, 60, 63, 64, 65, 67, 68, 80, 95,
+            96, 97, 127, 128,
+        ] {
+            let msg: Vec<u8> = (0..len).map(|i| (i * 37 + 13) as u8).collect();
+            let expected = *blake3::hash(&msg).as_bytes();
+            verify_blake_output_with_limbs(&msg, expected, &USEFUL_LIMB_LENGTHS);
+        }
+
+        // Verify that an invalid limb in the unused msg_p1 padding of a <=32B message still fails OP_VERIFY
+        let zero = script! { {0} {0} {0} {0} {0} {0} {0} {0} {0} };
+        let fake_zero = script! { {0} {0} {0} {0} {0} {0} {0} {0} {-1} };
+        let res = execute_script(script! {
+            {zero} {fake_zero} {blake3_compute_script(32)}
+        });
+        assert!(!res.success);
         assert_eq!(res.last_opcode, Some(bitcoin::opcodes::all::OP_VERIFY));
     }
 }
